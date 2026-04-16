@@ -1,0 +1,65 @@
+# R4-exp3: I2V score models 传 clip_fea + 弱化的 y（image_latent 加强噪声）
+# real_score / fake_score 使用 I2V-1.3B（in_dim=36），传 clip_fea + 加噪的 y
+# 目的: 保留 y 的结构信息（mask 通道），但削弱 image_latent 的像素级锚定
+# 对 y 中的 image_latent（后 16 通道）加入 noise_scale=0.8 的高斯噪声
+# 对比: exp2（y 全零）vs exp3（y 加噪）
+# 预期: 如果弱化的 y 能提供有用的结构信息而不导致锚定，效果应优于 exp2
+score_i2v_mode: noisy_y  # 传 clip_fea + 加噪的 y
+score_y_noise_scale: 0.8  # 对 y 中 image_latent 加噪的强度（0=不加噪，1=纯噪声）
+generator_ckpt: /apdcephfs/wx_feature/home/cedricnie/Causal-Forcing/outputs/stage2_ode_i2v/checkpoint_model_003000/model.pt
+generator_grad:
+  model: true
+real_name: Wan2.1-Fun-1.3B-InP
+fake_name: Wan2.1-Fun-1.3B-InP
+clip_model_dir: wan_models/Wan2.1-Fun-1.3B-InP
+generator_fsdp_wrap_strategy: size
+real_score_fsdp_wrap_strategy: size
+fake_score_fsdp_wrap_strategy: size
+text_encoder_fsdp_wrap_strategy: size
+denoising_step_list:
+- 1000
+- 750
+- 500
+- 250
+warp_denoising_step: true
+ts_schedule: false
+num_train_timestep: 1000
+timestep_shift: 5.0
+guidance_scale: 3.0
+denoising_loss_type: flow
+mixed_precision: true
+seed: 42
+sharding_strategy: hybrid_full
+lr: 2.0e-06
+lr_critic: 4.0e-07
+beta1: 0.0
+beta2: 0.999
+beta1_critic: 0.0
+beta2_critic: 0.999
+weight_decay: 0.01
+batch_size: 1
+ema_weight: 0.99
+ema_start_step: 200
+total_batch_size: 8
+log_iters: 200
+max_iters: 600
+negative_prompt: '色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走'
+dfake_gen_update_ratio: 5
+image_or_video_shape:
+- 1
+- 21
+- 16
+- 60
+- 104
+distribution_loss: dmd
+trainer: score_distillation
+gradient_checkpointing: true
+num_frame_per_block: 4
+load_raw_video: false
+i2v: true
+causal: true
+independent_first_frame: true
+model_kwargs:
+  model_name: Wan2.1-Fun-1.3B-InP
+  timestep_shift: 5.0
+data_path: /apdcephfs/wx_feature/home/cedricnie/data/lmdb_1219

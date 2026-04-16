@@ -2,8 +2,20 @@ from pipeline import SelfForcingTrainingPipeline
 import torch.nn.functional as F
 from typing import Optional, Tuple
 import torch
+import os
+import time
 
 from model.base import SelfForcingModel
+
+
+def dmd_log(message, rank=None):
+    """DMD 诊断日志：只在 rank 0 打印"""
+    resolved_rank = os.environ.get("RANK", "?") if rank is None else rank
+    if str(resolved_rank) == "0":
+        print(
+            f"[{time.strftime('%F %T')}] [DMD-DIAG] {message}",
+            flush=True,
+        )
 
 
 class DMD(SelfForcingModel):
@@ -27,6 +39,27 @@ class DMD(SelfForcingModel):
         if args.gradient_checkpointing:
             self.generator.enable_gradient_checkpointing()
             self.fake_score.enable_gradient_checkpointing()
+
+        # 实验控制标记
+        self.exp_disable_dmd_loss = getattr(args, 'exp_disable_dmd_loss', False)
+        self.exp_perturb_fake_score = getattr(args, 'exp_perturb_fake_score', 0.0)
+        self._diag_counter = 0  # 诊断日志计数器
+        self._diag_interval = 5  # 每 5 步打印一次详细诊断
+
+        # Score models 的 I2V 条件控制模式
+        # - None / "full": 完整传递 clip_fea + y（默认，原始行为）
+        # - "zero_all": clip_fea 全零 + y 全零（保持 in_dim=36 架构但无 I2V 信息）
+        # - "clip_only": 只传 clip_fea，y 全零（只有语义级条件）
+        # - "noisy_y": 传 clip_fea + 加噪的 y（削弱像素级锚定）
+        self.score_i2v_mode = getattr(args, 'score_i2v_mode', None)
+        self.score_y_noise_scale = getattr(args, 'score_y_noise_scale', 0.8)
+        if self.score_i2v_mode:
+            dmd_log(f"[R4] Score I2V 条件模式: {self.score_i2v_mode}, y_noise_scale={self.score_y_noise_scale}")
+
+        if self.exp_disable_dmd_loss:
+            dmd_log("[EXP] DMD loss 已禁用，generator 只使用 regression loss")
+        if self.exp_perturb_fake_score > 0:
+            dmd_log(f"[EXP] fake_score 将在 FSDP 包装后添加 {self.exp_perturb_fake_score} 幅度的随机扰动")
 
         # this will be init later with fsdp-wrapped modules
         self.inference_pipeline: SelfForcingTrainingPipeline = None
@@ -53,6 +86,87 @@ class DMD(SelfForcingModel):
         
 
 
+    def _zero_i2v_conditions(self, conditional_dict: dict, zero_clip=True, zero_y=True) -> dict:
+        """将条件字典中的 I2V 条件置零。
+        
+        Args:
+            conditional_dict: 原始条件字典
+            zero_clip: 是否将 clip_fea 置零
+            zero_y: 是否将 y 置零
+        Returns:
+            新的条件字典（浅拷贝）
+        """
+        score_dict = dict(conditional_dict)
+        if zero_clip:
+            clip_fea = score_dict.get("clip_fea", None)
+            if clip_fea is not None:
+                score_dict["clip_fea"] = torch.zeros_like(clip_fea)
+        if zero_y:
+            y = score_dict.get("y", None)
+            if y is not None:
+                if isinstance(y, list):
+                    score_dict["y"] = [torch.zeros_like(yi) for yi in y]
+                else:
+                    score_dict["y"] = torch.zeros_like(y)
+        return score_dict
+
+    def _prepare_score_conditional_dict(self, conditional_dict: dict) -> dict:
+        """根据 score_i2v_mode 处理传给 score models 的条件字典。
+        
+        Generator 始终接收完整的 I2V 条件，但 score models 可以接收不同程度的条件：
+        - full/None: 完整条件（原始行为）
+        - zero_all: clip_fea 全零 + y 全零
+        - clip_only: 只传 clip_fea，y 全零
+        - noisy_y: 传 clip_fea + 加噪的 y
+        - asymmetric: 此模式在 _compute_kl_grad 中特殊处理，此方法不处理
+        """
+        if self.score_i2v_mode is None or self.score_i2v_mode == "full" or self.score_i2v_mode == "asymmetric":
+            return conditional_dict
+        
+        # 浅拷贝，避免修改原始 dict（generator 还需要用）
+        score_dict = dict(conditional_dict)
+        
+        clip_fea = score_dict.get("clip_fea", None)
+        y = score_dict.get("y", None)
+        
+        if self.score_i2v_mode == "zero_all":
+            # clip_fea 全零 + y 全零
+            if clip_fea is not None:
+                score_dict["clip_fea"] = torch.zeros_like(clip_fea)
+            if y is not None:
+                if isinstance(y, list):
+                    score_dict["y"] = [torch.zeros_like(yi) for yi in y]
+                else:
+                    score_dict["y"] = torch.zeros_like(y)
+                    
+        elif self.score_i2v_mode == "clip_only":
+            # 保留 clip_fea，y 全零
+            if y is not None:
+                if isinstance(y, list):
+                    score_dict["y"] = [torch.zeros_like(yi) for yi in y]
+                else:
+                    score_dict["y"] = torch.zeros_like(y)
+                    
+        elif self.score_i2v_mode == "noisy_y":
+            # 保留 clip_fea，对 y 中的 image_latent（后 16 通道）加噪
+            if y is not None:
+                noisy_y_list = []
+                y_items = y if isinstance(y, list) else [y[b] for b in range(y.shape[0])]
+                for yi in y_items:
+                    # yi: [20, F, H, W] = [4ch mask + 16ch latent]
+                    yi_noisy = yi.clone()
+                    # 只对后 16 通道（image_latent）加噪，保留前 4 通道（mask）
+                    latent_part = yi_noisy[4:]  # [16, F, H, W]
+                    noise = torch.randn_like(latent_part)
+                    # 线性插值: noisy = (1-scale)*latent + scale*noise
+                    yi_noisy[4:] = (1 - self.score_y_noise_scale) * latent_part + self.score_y_noise_scale * noise
+                    noisy_y_list.append(yi_noisy)
+                score_dict["y"] = noisy_y_list
+        else:
+            dmd_log(f"[WARNING] 未知的 score_i2v_mode: {self.score_i2v_mode}，使用原始条件")
+        
+        return score_dict
+
     def _compute_kl_grad(
         self, noisy_image_or_video: torch.Tensor,
         estimated_clean_image_or_video: torch.Tensor,
@@ -73,17 +187,31 @@ class DMD(SelfForcingModel):
             - kl_grad: a tensor representing the KL grad.
             - kl_log_dict: a dictionary containing the intermediate tensors for logging.
         """
+        # [R4] 根据 score_i2v_mode 处理传给 score models 的条件
+        if self.score_i2v_mode == "asymmetric":
+            # 非对称模式: fake_score 接收完整 I2V 条件，real_score 接收全零 I2V 条件
+            fake_cond_dict = conditional_dict  # 完整条件
+            fake_uncond_dict = unconditional_dict
+            real_cond_dict = self._zero_i2v_conditions(conditional_dict, zero_clip=True, zero_y=True)
+            real_uncond_dict = self._zero_i2v_conditions(unconditional_dict, zero_clip=True, zero_y=True)
+        else:
+            # 对称模式: real_score 和 fake_score 接收相同的处理后条件
+            fake_cond_dict = self._prepare_score_conditional_dict(conditional_dict)
+            fake_uncond_dict = self._prepare_score_conditional_dict(unconditional_dict)
+            real_cond_dict = fake_cond_dict
+            real_uncond_dict = fake_uncond_dict
+
         # Step 1: Compute the fake score
         _, pred_fake_image_cond = self.fake_score(
             noisy_image_or_video=noisy_image_or_video,
-            conditional_dict=conditional_dict,
+            conditional_dict=fake_cond_dict,
             timestep=timestep
         )
 
         if self.fake_guidance_scale != 0.0:
             _, pred_fake_image_uncond = self.fake_score(
                 noisy_image_or_video=noisy_image_or_video,
-                conditional_dict=unconditional_dict,
+                conditional_dict=fake_uncond_dict,
                 timestep=timestep
             )
             pred_fake_image = pred_fake_image_cond + (
@@ -97,13 +225,13 @@ class DMD(SelfForcingModel):
         # and add them together to achieve cfg (https://arxiv.org/abs/2207.12598)
         _, pred_real_image_cond = self.real_score(
             noisy_image_or_video=noisy_image_or_video,
-            conditional_dict=conditional_dict,
+            conditional_dict=real_cond_dict,
             timestep=timestep
         )
 
         _, pred_real_image_uncond = self.real_score(
             noisy_image_or_video=noisy_image_or_video,
-            conditional_dict=unconditional_dict,
+            conditional_dict=real_uncond_dict,
             timestep=timestep
         )
 
@@ -114,12 +242,34 @@ class DMD(SelfForcingModel):
         # Step 3: Compute the DMD gradient (DMD paper eq. 7).
         grad = (pred_fake_image - pred_real_image)
 
+        # ===== DMD 诊断日志 =====
+        if self._diag_counter % self._diag_interval == 0:
+            with torch.no_grad():
+                diff = (pred_fake_image - pred_real_image).abs()
+                # 整体统计
+                dmd_log(f"step={self._diag_counter} | t={timestep[0,0].item():.0f} | "
+                        f"pred_real: mean={pred_real_image.mean().item():.6f} std={pred_real_image.std().item():.6f} | "
+                        f"pred_fake: mean={pred_fake_image.mean().item():.6f} std={pred_fake_image.std().item():.6f} | "
+                        f"diff: mean={diff.mean().item():.6f} max={diff.max().item():.6f}")
+                # 逐帧统计
+                num_frames = diff.shape[1]
+                frame_diffs = [diff[:, f].mean().item() for f in range(num_frames)]
+                dmd_log(f"  per-frame diff: " + " ".join([f"f{i}={d:.5f}" for i, d in enumerate(frame_diffs)]))
+                # grad 统计
+                dmd_log(f"  grad (before norm): mean={grad.mean().item():.6f} std={grad.std().item():.6f} "
+                        f"abs_mean={grad.abs().mean().item():.6f}")
+
         # TODO: Change the normalizer for causal teacher
         if normalization:
             # Step 4: Gradient normalization (DMD paper eq. 8).
             p_real = (estimated_clean_image_or_video - pred_real_image)
             normalizer = torch.abs(p_real).mean(dim=[1, 2, 3, 4], keepdim=True)
             grad = grad / normalizer
+
+            if self._diag_counter % self._diag_interval == 0:
+                dmd_log(f"  normalizer={normalizer.mean().item():.6f} | "
+                        f"grad (after norm): mean={grad.mean().item():.6f} abs_mean={grad.abs().mean().item():.6f}")
+
         grad = torch.nan_to_num(grad)
 
         return grad, {
@@ -226,14 +376,30 @@ class DMD(SelfForcingModel):
         )
 
         # Step 2: Compute the DMD loss
-        dmd_loss, dmd_log_dict = self.compute_distribution_matching_loss(
-            image_or_video=pred_image,
-            conditional_dict=conditional_dict,
-            unconditional_dict=unconditional_dict,
-            gradient_mask=gradient_mask,
-            denoised_timestep_from=denoised_timestep_from,
-            denoised_timestep_to=denoised_timestep_to
-        )
+        self._diag_counter += 1  # 在 generator_loss 中统一递增诊断计数器
+        if self.exp_disable_dmd_loss:
+            # [EXP4] 禁用 DMD loss，返回零 loss
+            dmd_loss = torch.tensor(0.0, device=pred_image.device, dtype=pred_image.dtype, requires_grad=True)
+            dmd_log_dict = {
+                "dmdtrain_gradient_norm": torch.tensor(0.0),
+                "timestep": torch.tensor(0.0)
+            }
+            if self._diag_counter % self._diag_interval == 0:
+                dmd_log(f"[EXP4] DMD loss 已禁用，返回零 loss")
+        else:
+            dmd_loss, dmd_log_dict = self.compute_distribution_matching_loss(
+                image_or_video=pred_image,
+                conditional_dict=conditional_dict,
+                unconditional_dict=unconditional_dict,
+                gradient_mask=gradient_mask,
+                denoised_timestep_from=denoised_timestep_from,
+                denoised_timestep_to=denoised_timestep_to
+            )
+
+        # 日志：generator loss 值
+        if self._diag_counter % self._diag_interval == 0:
+            dmd_log(f"  generator_loss={dmd_loss.item():.6f} | pred_image shape={list(pred_image.shape)} | "
+                    f"gradient_mask={'None' if gradient_mask is None else list(gradient_mask.shape)}")
 
         return dmd_loss, dmd_log_dict
 
@@ -293,9 +459,15 @@ class DMD(SelfForcingModel):
             critic_timestep.flatten(0, 1)
         ).unflatten(0, image_or_video_shape[:2])
 
+        # [R4] critic 也使用处理后的条件
+        # asymmetric 模式下 fake_score 接收完整条件，其他模式统一处理
+        if self.score_i2v_mode == "asymmetric":
+            fake_cond_dict = conditional_dict  # 完整条件
+        else:
+            fake_cond_dict = self._prepare_score_conditional_dict(conditional_dict)
         _, pred_fake_image = self.fake_score(
             noisy_image_or_video=noisy_generated_image,
-            conditional_dict=conditional_dict,
+            conditional_dict=fake_cond_dict,
             timestep=critic_timestep
         )
 

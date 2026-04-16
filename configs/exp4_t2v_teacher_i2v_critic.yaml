@@ -1,0 +1,67 @@
+# R5-exp4: 1.3B T2V 教师 + 1.3B I2V 判别器（交叉架构实验 B）
+# 目的: 验证 T2V 教师 + I2V 判别器的组合是否能产生有效的 DMD 梯度
+# 教师（real_score）= T2V-1.3B（in_dim=16），只接收 text 条件（自动忽略 clip_fea 和 y）
+# 判别器（fake_score）= I2V-1.3B（in_dim=36），接收完整 I2V 条件（clip_fea + y）
+# 反向的条件不对称：判别器被 I2V 条件"锚定"，教师没有 → pred_real ≠ pred_fake
+# 对比: exp3（I2V教师+T2V判别器）和 test4（T2V+T2V，成功）
+# exp3 vs exp4 可以精确定位：是教师端还是判别器端的 I2V 条件导致了问题
+# 预期: 如果 exp4 效果好 → 判别器接收 I2V 条件不是问题
+#        如果 exp4 效果差 → 判别器接收 I2V 条件会导致问题
+# 注意: 不需要设置 score_i2v_mode，因为 T2V 模型会自动忽略 I2V 条件
+generator_ckpt: /apdcephfs/wx_feature/home/cedricnie/Causal-Forcing/outputs/stage2_ode_i2v/checkpoint_model_003000/model.pt
+generator_grad:
+  model: true
+real_name: Wan2.1-T2V-1.3B
+fake_name: Wan2.1-Fun-1.3B-InP
+clip_model_dir: wan_models/Wan2.1-Fun-1.3B-InP
+generator_fsdp_wrap_strategy: size
+real_score_fsdp_wrap_strategy: size
+fake_score_fsdp_wrap_strategy: size
+text_encoder_fsdp_wrap_strategy: size
+denoising_step_list:
+- 1000
+- 750
+- 500
+- 250
+warp_denoising_step: true
+ts_schedule: false
+num_train_timestep: 1000
+timestep_shift: 5.0
+guidance_scale: 3.0
+denoising_loss_type: flow
+mixed_precision: true
+seed: 42
+sharding_strategy: hybrid_full
+lr: 2.0e-06
+lr_critic: 4.0e-07
+beta1: 0.0
+beta2: 0.999
+beta1_critic: 0.0
+beta2_critic: 0.999
+weight_decay: 0.01
+batch_size: 1
+ema_weight: 0.99
+ema_start_step: 200
+total_batch_size: 8
+log_iters: 100
+max_iters: 600
+negative_prompt: '色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走'
+dfake_gen_update_ratio: 5
+image_or_video_shape:
+- 1
+- 21
+- 16
+- 60
+- 104
+distribution_loss: dmd
+trainer: score_distillation
+gradient_checkpointing: true
+num_frame_per_block: 4
+load_raw_video: false
+i2v: true
+causal: true
+independent_first_frame: true
+model_kwargs:
+  model_name: Wan2.1-Fun-1.3B-InP
+  timestep_shift: 5.0
+data_path: /apdcephfs/wx_feature/home/cedricnie/data/lmdb_1219

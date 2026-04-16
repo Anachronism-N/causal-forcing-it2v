@@ -108,6 +108,17 @@ class Trainer:
             self.model.clip_encoder = self.model.clip_encoder.to(
                 device=self.device, dtype=torch.bfloat16 if config.mixed_precision else torch.float32)
 
+        # [EXP3] fake_score 随机扰动初始化：在 FSDP 包装后对 fake_score 添加随机扰动
+        perturb_scale = getattr(config, 'exp_perturb_fake_score', 0.0)
+        if perturb_scale > 0:
+            debug_log(f"[EXP3] 对 fake_score 添加 {perturb_scale} 幅度的随机扰动...")
+            with torch.no_grad():
+                for name, param in self.model.fake_score.named_parameters():
+                    if param.requires_grad:
+                        noise = torch.randn_like(param) * perturb_scale * param.abs().mean().clamp(min=1e-8)
+                        param.add_(noise)
+            debug_log(f"[EXP3] fake_score 扰动完成")
+
         if not config.no_visualize or config.load_raw_video or getattr(config, 'i2v', False):
             self.model.vae = self.model.vae.to(
                 device=self.device, dtype=torch.bfloat16 if config.mixed_precision else torch.float32)
@@ -365,8 +376,12 @@ class Trainer:
                 if self.generator_ema is not None:
                     self.generator_ema.update(self.model.generator)
                 
-                
-                
+                # 训练日志：generator 更新
+                if self.is_main_process and self.step % 10 == 0:
+                    gen_loss = generator_log_dict["generator_loss"].mean().item()
+                    gen_grad = generator_log_dict["generator_grad_norm"].mean().item()
+                    dmd_grad = generator_log_dict["dmdtrain_gradient_norm"].mean().item()
+                    debug_log(f"step={self.step} | GEN_UPDATE | loss={gen_loss:.6f} grad_norm={gen_grad:.4f} dmd_grad_norm={dmd_grad:.6f}")
 
             # Train the critic
             self.critic_optimizer.zero_grad(set_to_none=True)
@@ -374,6 +389,12 @@ class Trainer:
             critic_log_dict = self.fwdbwd_one_step(batch, False)
                 
             self.critic_optimizer.step()
+
+            # 训练日志：critic 更新
+            if self.is_main_process and self.step % 10 == 0:
+                crit_loss = critic_log_dict["critic_loss"].mean().item()
+                crit_grad = critic_log_dict["critic_grad_norm"].mean().item()
+                debug_log(f"step={self.step} | CRITIC_UPDATE | loss={crit_loss:.6f} grad_norm={crit_grad:.4f}")
 
             # Increment the step since we finished gradient update
             self.step += 1

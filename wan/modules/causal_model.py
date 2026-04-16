@@ -773,7 +773,14 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                 num_frames_x = u_x.shape[1]  # x: [C, F, H, W]
                 num_frames_y = u_y.shape[1]  # y: [C_y, F, H, W]
                 if num_frames_y > num_frames_x:
-                    u_y = u_y[:, current_frame_idx:current_frame_idx + num_frames_x]
+                    end_idx = min(current_frame_idx + num_frames_x, num_frames_y)
+                    u_y = u_y[:, current_frame_idx:end_idx]
+                    # 如果 y 帧数不够（越界），用零填充到与 x 相同的帧数
+                    if u_y.shape[1] < num_frames_x:
+                        pad = torch.zeros(
+                            u_y.shape[0], num_frames_x - u_y.shape[1], *u_y.shape[2:],
+                            device=u_y.device, dtype=u_y.dtype)
+                        u_y = torch.cat([u_y, pad], dim=1)
                 y_sliced.append(u_y)
             x = [torch.cat([u, v], dim=0) for u, v in zip(x, y_sliced)]
 
