@@ -23,11 +23,12 @@ if [ ! -f "$CKPT_DIR/model.pt" ]; then
     ls outputs/${EXP_NAME}/checkpoint_model_*/model.pt 2>/dev/null || echo "  (无)"
     exit 1
 fi
+# 默认使用 generator 原始权重（不使用 EMA）
+# EMA 在 DMD 短训练中会导致效果退化，详见 docs/11_stage3_experiment_log.md
 python inference.py \
   --config_path "configs/${EXP_NAME}.yaml" \
   --checkpoint_path "$CKPT_DIR/model.pt" \
   --output_folder "$OUTPUT_DIR" \
   --num_output_frames "$NUM_FRAMES" \
   --i2v \
-  --use_ema \
   --data_path "/apdcephfs/wx_feature/home/cedricnie/LongLive/test_model_perf"

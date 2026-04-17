@@ -1,0 +1,63 @@
+# R7-exp2: 降低学习率验证训练稳定性
+# 基于 R5-exp2 的成功配置（14B I2V 教师 + 正常 I2V 条件）
+# 核心变化: lr 从 2e-6 降低到 5e-7（4倍），lr_critic 从 4e-7 降低到 1e-7
+# 目的: 验证降低学习率是否能稳定训练（减少 loss 波动），使得更多步数不崩坏
+# 对比: exp1（lr=2e-6）vs exp2（lr=5e-7），观察 loss 波动和推理质量
+# 预期: loss 波动减小，400/500 步的质量可能优于 exp1
+generator_ckpt: /apdcephfs/wx_feature/home/cedricnie/Causal-Forcing/outputs/stage2_ode_i2v/checkpoint_model_003000/model.pt
+generator_grad:
+  model: true
+real_name: Wan2.1-I2V-14B-720P
+fake_name: Wan2.1-Fun-1.3B-InP
+clip_model_dir: wan_models/Wan2.1-Fun-1.3B-InP
+generator_fsdp_wrap_strategy: size
+real_score_fsdp_wrap_strategy: size
+fake_score_fsdp_wrap_strategy: size
+text_encoder_fsdp_wrap_strategy: size
+denoising_step_list:
+- 1000
+- 750
+- 500
+- 250
+warp_denoising_step: true
+ts_schedule: false
+num_train_timestep: 1000
+timestep_shift: 5.0
+guidance_scale: 3.0
+denoising_loss_type: flow
+mixed_precision: true
+seed: 42
+sharding_strategy: hybrid_full
+lr: 5.0e-07
+lr_critic: 1.0e-07
+beta1: 0.0
+beta2: 0.999
+beta1_critic: 0.0
+beta2_critic: 0.999
+weight_decay: 0.01
+batch_size: 1
+ema_weight: 0.99
+ema_start_step: 0
+total_batch_size: 8
+log_iters: 50
+max_iters: 500
+negative_prompt: '色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走'
+dfake_gen_update_ratio: 5
+image_or_video_shape:
+- 1
+- 21
+- 16
+- 60
+- 104
+distribution_loss: dmd
+trainer: score_distillation
+gradient_checkpointing: true
+num_frame_per_block: 4
+load_raw_video: false
+i2v: true
+causal: true
+independent_first_frame: true
+model_kwargs:
+  model_name: Wan2.1-Fun-1.3B-InP
+  timestep_shift: 5.0
+data_path: /apdcephfs/wx_feature/home/cedricnie/data/lmdb_1219

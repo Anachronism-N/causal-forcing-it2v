@@ -36,7 +36,7 @@ beta2_critic: 0.999
 weight_decay: 0.01
 batch_size: 1
 ema_weight: 0.99
-ema_start_step: 200
+ema_start_step: 999999  # 禁用 EMA：DMD 短训练中 EMA 会导致效果退化（详见 docs/11_stage3_experiment_log.md）
 total_batch_size: 8
 log_iters: 100
 max_iters: 500

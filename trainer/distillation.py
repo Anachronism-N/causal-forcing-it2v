@@ -223,14 +223,16 @@ class Trainer:
         critic_state_dict = fsdp_state_dict(
             self.model.fake_score)
 
-        if self.config.ema_start_step < self.step:
-            state_dict = {
-                "generator_ema": self.generator_ema.state_dict(),
-            }
+        # 始终保存 generator 原始权重
+        state_dict = {
+            "generator": generator_state_dict,
+        }
+        # 如果 EMA 已初始化，同时保存 EMA 权重
+        if self.generator_ema is not None and self.config.ema_start_step < self.step:
+            state_dict["generator_ema"] = self.generator_ema.state_dict()
+            debug_log(f"step={self.step} | SAVE | 同时保存 generator + generator_ema")
         else:
-            state_dict = {
-                "generator": generator_state_dict,
-            }
+            debug_log(f"step={self.step} | SAVE | 仅保存 generator（EMA 未初始化或未达到 ema_start_step）")
 
         if self.is_main_process:
             os.makedirs(os.path.join(self.output_path,

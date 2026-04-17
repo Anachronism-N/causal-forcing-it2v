@@ -120,11 +120,13 @@ class CausalInferencePipeline(torch.nn.Module):
             init_start.record()
 
         # Step 1: Initialize KV cache to all zeros
-        if self.kv_cache1 is None:
+        required_kv_size = num_output_frames * self.frame_seq_length
+        if self.kv_cache1 is None or self.kv_cache1[0]["k"].shape[1] < required_kv_size:
             self._initialize_kv_cache(
                 batch_size=batch_size,
                 dtype=noise.dtype,
-                device=noise.device
+                device=noise.device,
+                num_output_frames=num_output_frames
             )
             self._initialize_crossattn_cache(
                 batch_size=batch_size,
@@ -291,7 +293,7 @@ class CausalInferencePipeline(torch.nn.Module):
         else:
             return video
 
-    def _initialize_kv_cache(self, batch_size, dtype, device):
+    def _initialize_kv_cache(self, batch_size, dtype, device, num_output_frames=None):
         """
         Initialize a Per-GPU KV cache for the Wan model.
         """
@@ -299,8 +301,11 @@ class CausalInferencePipeline(torch.nn.Module):
         if self.local_attn_size != -1:
             # Use the local attention size to compute the KV cache size
             kv_cache_size = self.local_attn_size * self.frame_seq_length
+        elif num_output_frames is not None:
+            # 根据实际输出帧数动态计算 KV cache 大小
+            kv_cache_size = num_output_frames * self.frame_seq_length
         else:
-            # Use the default KV cache size
+            # Use the default KV cache size (21 frames)
             kv_cache_size = 32760
 
         for _ in range(self.num_transformer_blocks):
