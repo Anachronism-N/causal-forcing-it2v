@@ -25,7 +25,8 @@ batch_size: 1
 log_iters: 1000
 trainer: ode
 gradient_checkpointing: true
-num_frame_per_block: 3
+num_frame_per_block: 4
+independent_first_frame: true
 # I2V 特有配置
 i2v: true
 model_kwargs:

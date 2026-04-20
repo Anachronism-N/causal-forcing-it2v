@@ -23,9 +23,10 @@ import os
 from utils.dataset import LatentLMDBDataset
 
 
-def init_model(device, model_name="Wan2.1-Fun-1.3B-InP"):
+def init_model(device, model_name="Wan2.1-Fun-1.3B-InP", num_frame_per_block=4, independent_first_frame=True):
     model = WanDiffusionWrapper(model_name=model_name, is_causal=True).to(device).to(torch.float32)
-    model.model.num_frame_per_block = 3
+    model.model.num_frame_per_block = num_frame_per_block
+    model.model.independent_first_frame = independent_first_frame
 
     encoder = WanTextEncoder().to(device).to(torch.float32)
 
@@ -93,6 +94,15 @@ def main():
     parser.add_argument("--generator_ckpt", type=str, required=True)
     parser.add_argument("--guidance_scale", type=float, default=6.0)
     parser.add_argument("--model_name", type=str, default="Wan2.1-Fun-1.3B-InP")
+    parser.add_argument("--num_frames", type=int, default=21,
+                        help="Total number of latent frames. Use 1+4*N form when independent_first_frame is set.")
+    parser.add_argument("--num_frame_per_block", type=int, default=4,
+                        help="Number of frames per block (should be 4 for I2V with independent_first_frame).")
+    parser.add_argument("--independent_first_frame", action="store_true", default=True,
+                        help="Treat the first frame independently (required for I2V).")
+    parser.add_argument("--lat_h", type=int, default=60, help="Latent height.")
+    parser.add_argument("--lat_w", type=int, default=104, help="Latent width.")
+    parser.add_argument("--lat_c", type=int, default=16, help="Latent channels.")
 
     args = parser.parse_args()
 
@@ -106,7 +116,9 @@ def main():
     torch.backends.cudnn.allow_tf32 = True
 
     model, encoder, vae, clip_encoder, scheduler, unconditional_dict = init_model(
-        device=device, model_name=args.model_name)
+        device=device, model_name=args.model_name,
+        num_frame_per_block=args.num_frame_per_block,
+        independent_first_frame=args.independent_first_frame)
 
     # 加载 Stage 1 checkpoint
     state_dict = torch.load(args.generator_ckpt, map_location="cpu")
@@ -127,9 +139,9 @@ def main():
         os.makedirs(args.output_folder, exist_ok=True)
 
     total_steps = int(math.ceil(len(dataset) / dist.get_world_size()))
-    image_or_video_shape = [1, 21, 16, 60, 104]
+    image_or_video_shape = [1, args.num_frames, args.lat_c, args.lat_h, args.lat_w]
 
-    for index in tqdm(total_steps, disable=(dist.get_rank() != 0)):
+    for index in tqdm(range(total_steps), disable=(dist.get_rank() != 0)):
         prompt_index = index * dist.get_world_size() + dist.get_rank()
         if prompt_index >= len(dataset):
             continue
@@ -155,12 +167,12 @@ def main():
 
         # ODE sampling
         latents = torch.randn(
-            [1, 21, 16, 60, 104], dtype=torch.float32, device=device)
+            [1, args.num_frames, args.lat_c, args.lat_h, args.lat_w], dtype=torch.float32, device=device)
 
         noisy_input = []
 
         for progress_id, t in enumerate(tqdm(scheduler.timesteps, disable=(dist.get_rank() != 0))):
-            timestep = t * torch.ones([1, 21], device=device, dtype=torch.float32)
+            timestep = t * torch.ones([1, args.num_frames], device=device, dtype=torch.float32)
             noisy_input.append(latents)
 
             f_cond, x0_pred_cond = model(
